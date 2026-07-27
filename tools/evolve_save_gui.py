@@ -156,11 +156,19 @@ class App(tk.Tk):
             return
 
         data = self.save_path.read_bytes()
-        all_records = find_evolvable_records(data, self.recipes)
+        all_found = find_evolvable_records(data, self.recipes)
+
+        # Quest Magnus with no known evolution (e.g. permanent keepsakes like
+        # "Family Tree") are shown for visibility only - we have no
+        # game-verified target id to patch them to, so they're never
+        # selectable.
+        info_only = [r for r in all_found if r.recipe.is_quest and not r.recipe.has_known_evolution]
+        all_records = [r for r in all_found if r.recipe.has_known_evolution]
+
         hidden_count = sum(1 for r in all_records if not r.high_confidence)
         self.records = all_records if self.show_unconfirmed.get() else [r for r in all_records if r.high_confidence]
 
-        if not self.records:
+        if not self.records and not info_only:
             ttk.Label(self.checklist_frame, text="No evolvable Magnus found.").pack(anchor="w")
             if hidden_count:
                 ttk.Label(
@@ -182,6 +190,11 @@ class App(tk.Tk):
             self._add_section_header("Combat Magnus (battle deck)")
             for rec in combat_records:
                 self._add_checkrow(rec, show_hours=True)
+
+        if info_only:
+            self._add_section_header("Detected, but not evolvable (no known evolution)")
+            for rec in info_only:
+                ttk.Label(self.checklist_frame, text=rec.recipe.name, foreground="#888").pack(anchor="w")
 
         if hidden_count and not self.show_unconfirmed.get():
             ttk.Label(
@@ -232,7 +245,7 @@ class App(tk.Tk):
             backup_path = make_backup(self.save_path)
             self._log(f"Backed up to {backup_path}")
             for rec in selected:
-                patch_offset(self.save_path, rec.offset, rec.id, rec.recipe.target_id)
+                patch_offset(self.save_path, rec.offset, rec.id, rec.recipe.target_id, id_width=rec.id_width)
                 self._log(f"Evolved {rec.recipe.name} -> {rec.recipe.target_name}")
             self._log("Done. Load this save in-game to see the change.")
         except Exception as ex:

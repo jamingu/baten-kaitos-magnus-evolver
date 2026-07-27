@@ -63,7 +63,21 @@ public class Plugin : BasePlugin
                 continue;
             }
 
-            if (rom == null || rom.snTimeChangeMagnusNo == 0)
+            if (rom == null)
+            {
+                continue;
+            }
+
+            // Quest Magnus (sortCategory==250) are tracked via SystemData.gQCard, a
+            // small fixed-size array - some genuinely don't evolve at all (their
+            // rom's snTimeChangeMagnusNo is legitimately 0, e.g. "Family Tree").
+            // Include them anyway so the save-editor tool can still recognize and
+            // display them (just not offer to evolve them) - excluding them here
+            // would make them silently vanish from detection entirely. Non-quest
+            // ids with no evolution rule are still skipped; there are thousands of
+            // them and none are actionable.
+            var isQuest = rom.ucSortCategory == 250;
+            if (!isQuest && rom.snTimeChangeMagnusNo == 0)
             {
                 continue;
             }

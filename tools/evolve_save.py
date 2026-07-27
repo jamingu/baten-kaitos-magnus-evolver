@@ -61,12 +61,18 @@ def main() -> None:
 
     recipes = load_recipes(recipes_path)
     data = save_file.read_bytes()
-    all_records = find_evolvable_records(data, recipes)
+    all_found = find_evolvable_records(data, recipes)
+
+    # Quest Magnus with no known evolution (e.g. permanent keepsakes like
+    # "Family Tree") are shown for visibility only - we have no game-verified
+    # target id to patch them to, so they're never selectable.
+    info_only = [r for r in all_found if r.recipe.is_quest and not r.recipe.has_known_evolution]
+    all_records = [r for r in all_found if r.recipe.has_known_evolution]
 
     hidden_count = sum(1 for r in all_records if not r.high_confidence)
     records = all_records if args.show_unconfirmed else [r for r in all_records if r.high_confidence]
 
-    if not records:
+    if not records and not info_only:
         print("No evolvable Magnus found in this save file.")
         if hidden_count:
             print(f"({hidden_count} unconfirmed/low-confidence match(es) hidden - rerun with --show-unconfirmed to see them)")
@@ -97,6 +103,15 @@ def main() -> None:
             print(f"  [{i}] {rec.recipe.name} -> {rec.recipe.target_name}  ({hours:.1f}h threshold){flag}")
         print()
 
+    if info_only:
+        print("--- Quest Magnus detected but not evolvable (no known evolution) ---")
+        for rec in info_only:
+            print(f"  {rec.recipe.name}")
+        print()
+
+    if not records:
+        return
+
     print("Enter numbers to evolve (comma-separated), 'all', or blank to quit:")
     choice = input("> ").strip()
     if not choice:
@@ -116,7 +131,7 @@ def main() -> None:
     print(f"\nBacked up to {backup_path}")
 
     for rec in selected:
-        patch_offset(save_file, rec.offset, rec.id, rec.recipe.target_id)
+        patch_offset(save_file, rec.offset, rec.id, rec.recipe.target_id, id_width=rec.id_width)
         print(f"Evolved {rec.recipe.name} -> {rec.recipe.target_name} (offset {rec.offset})")
 
     print(f"\nDone. Load this save in-game to see the change.")

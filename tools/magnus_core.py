@@ -15,14 +15,21 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-# Record stride (bytes between consecutive Magnus ID fields) differs by
-# category - quest Magnus (world-map items, 8 bytes/record) are packed
-# tighter than combat/card Magnus (battle deck, 20 bytes/record - they carry
-# extra stat/spirit fields). sortCategory==250 is how the game itself marks
-# quest Magnus (confirmed against every known quest/combat item so far).
-QUEST_STRIDE = 8
+# Combat/card Magnus (battle deck) records are found by scanning the whole
+# save file for a 2-byte id with a same-stride neighbor 20 bytes away (they
+# carry extra stat/spirit fields). Quest Magnus don't work this way at all -
+# they live in SystemData.gQCard, a small *fixed-location* array (confirmed
+# identical across five independent save files: offset 1824, 8 slots of 8
+# bytes each - 4-byte id followed by a 4-byte "time" field whose relationship
+# to gTimeCount we haven't figured out, hence no quest wait-time display).
+# sortCategory==250 is how the game itself marks quest Magnus.
 COMBAT_STRIDE = 20
 QUEST_SORT_CATEGORY = 250
+
+GQCARD_OFFSET = 1824
+GQCARD_SLOTS = 8
+GQCARD_RECORD_SIZE = 8  # 4-byte id + 4-byte time
+GQCARD_BLANK_ID = 1150  # "Blank Magnus" - the placeholder filling empty slots, not a real held item
 
 SAVE_SUBPATH = ("Batenkaitos_Data", "sd", "py")
 
@@ -37,8 +44,11 @@ class Recipe:
     is_quest: bool
 
     @property
-    def stride(self) -> int:
-        return QUEST_STRIDE if self.is_quest else COMBAT_STRIDE
+    def has_known_evolution(self) -> bool:
+        # Some quest Magnus (e.g. "Family Tree") are permanent keepsakes with
+        # no evolution at all - the game's own data confirms target_id==0 for
+        # these, not a gap in what we've captured.
+        return self.target_id != 0
 
 
 @dataclass
@@ -46,7 +56,7 @@ class FoundRecord:
     offset: int
     id: int
     recipe: Recipe
-    stride: int
+    id_width: int
     high_confidence: bool
 
 
@@ -60,10 +70,11 @@ def load_recipes(path: Path) -> dict[int, Recipe]:
 
         # Quest Magnus thresholds read from the game's data are known-wrong -
         # MagnusLogicUtil.getMagnusRom() returns exactly 3600 seconds for
-        # every single quest Magnus regardless of its real duration (verified
-        # against several real, community-sourced values that ranged from 1h
-        # to 50h while our reading stayed flat at 1h). Zero it out here so
-        # nothing downstream displays a number we know is fabricated.
+        # every single (evolving) quest Magnus regardless of its real
+        # duration (verified against several real, community-sourced values
+        # that ranged from 1h to 50h while our reading stayed flat at 1h).
+        # Zero it out here so nothing downstream displays a number we know is
+        # fabricated. Non-evolving quest Magnus (targetId==0) already read 0.
         threshold = 0 if is_quest else r["thresholdSeconds"]
 
         # A handful of non-quest ids (e.g. the "Le Soleil"/"Le Jugement"
@@ -93,18 +104,41 @@ def find_all_offsets(data: bytes, magnus_id: int) -> list[int]:
     return offsets
 
 
-def find_evolvable_records(data: bytes, recipes: dict[int, Recipe]) -> list[FoundRecord]:
+def find_quest_records(data: bytes, recipes: dict[int, Recipe]) -> list[FoundRecord]:
     """
-    Scan raw save bytes for evolvable Magnus records.
+    Read SystemData.gQCard directly - a fixed-location, fixed-size array (see
+    the offset/size constants above), rather than scanning the file. This is
+    the only way quest Magnus are actually stored; a generic byte scan (as
+    used for combat Magnus) reliably finds nothing here since real quest
+    holdings never happen to match the required neighbor-stride pattern.
+    """
+    found: list[FoundRecord] = []
+    for slot in range(GQCARD_SLOTS):
+        offset = GQCARD_OFFSET + slot * GQCARD_RECORD_SIZE
+        if offset + 4 > len(data):
+            continue
+        magnus_id = struct.unpack(">i", data[offset:offset + 4])[0]
+        if magnus_id == GQCARD_BLANK_ID:
+            continue
+        recipe = recipes.get(magnus_id)
+        if recipe is None or not recipe.is_quest:
+            continue
+        found.append(FoundRecord(offset, magnus_id, recipe, id_width=4, high_confidence=True))
+    return found
+
+
+def find_combat_records(data: bytes, recipes: dict[int, Recipe]) -> list[FoundRecord]:
+    """
+    Scan raw save bytes for evolvable combat/card Magnus records.
 
     A single ID match is unreliable on its own (low ids can collide with
     unrelated data all over the file - we learned this the hard way).
-    Preferred evidence: a neighboring hit at exactly the id's own record
-    stride away, since real record arrays cluster this way and coincidental
-    byte matches essentially never do. But as holdings dwindle (e.g. only
-    one quest Magnus left un-evolved), a real record can end up with no
-    filled neighbor at all - so isolated hits are still reported, just
-    flagged as lower confidence instead of silently dropped.
+    Preferred evidence: a neighboring hit at exactly the record stride (20
+    bytes) away, since real record arrays cluster this way and coincidental
+    byte matches essentially never do. But as holdings dwindle (e.g. only one
+    of a kind left un-evolved), a real record can end up with no filled
+    neighbor at all - so isolated hits are still reported, just flagged as
+    lower confidence instead of silently dropped.
     """
     all_hits: list[tuple[int, int]] = []
     for magnus_id in recipes:
@@ -117,26 +151,28 @@ def find_evolvable_records(data: bytes, recipes: dict[int, Recipe]) -> list[Foun
 
     for off, id_ in all_hits:
         recipe = recipes[id_]
+        neighbors_are_hits = (off - COMBAT_STRIDE in by_offset) or (off + COMBAT_STRIDE in by_offset)
+        found.append(FoundRecord(off, id_, recipe, id_width=2, high_confidence=neighbors_are_hits))
 
-        # Each Magnus only ever lives in one record type (quest or combat),
-        # so only its own category's stride counts as a real match - this
-        # also rules out a lot of the coincidental noise a same-id-any-stride
-        # check would let through.
-        stride = recipe.stride
-        neighbors_are_hits = (off - stride in by_offset) or (off + stride in by_offset)
+    return found
 
-        found.append(FoundRecord(off, id_, recipe, stride, high_confidence=neighbors_are_hits))
 
+def find_evolvable_records(data: bytes, recipes: dict[int, Recipe]) -> list[FoundRecord]:
+    quest_recipes = {id_: r for id_, r in recipes.items() if r.is_quest}
+    combat_recipes = {id_: r for id_, r in recipes.items() if not r.is_quest}
+
+    found = find_quest_records(data, quest_recipes) + find_combat_records(data, combat_recipes)
     found.sort(key=lambda r: (not r.high_confidence, r.offset))
     return found
 
 
-def patch_offset(path: Path, offset: int, expected_id: int, new_id: int) -> None:
+def patch_offset(path: Path, offset: int, expected_id: int, new_id: int, id_width: int = 2) -> None:
+    fmt = ">i" if id_width == 4 else ">h"
     data = bytearray(path.read_bytes())
-    actual = struct.unpack(">h", data[offset:offset + 2])[0]
+    actual = struct.unpack(fmt, data[offset:offset + id_width])[0]
     if actual != expected_id:
         raise ValueError(f"offset {offset}: expected id {expected_id}, found {actual} - refusing to patch, file may have changed")
-    data[offset:offset + 2] = struct.pack(">h", new_id)
+    data[offset:offset + id_width] = struct.pack(fmt, new_id)
     path.write_bytes(data)
 
 
